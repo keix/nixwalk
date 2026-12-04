@@ -4,8 +4,8 @@
 //! means, how the screen is laid out, or that NixOS exists. Those live in
 //! ansi.zig, input.zig, renderer.zig and app.zig respectively.
 //!
-//! See docs/tty.md for the layer contract. The contracts that are easy to get
-//! wrong, restated here because they are load-bearing:
+//! The parts of the contract that are easy to get wrong, because they are
+//! load-bearing:
 //!
 //!   - `read` returns 0 when no data is available. That is NOT end-of-file.
 //!     Detect hangup from POLLHUP in the event loop instead.
@@ -223,7 +223,7 @@ pub fn isTty(fd: posix.fd_t) bool {
 }
 
 /// The raw-mode transformation, kept pure so it can be tested without a
-/// terminal. See docs/tty.md §8 for which of these actually carry weight.
+/// terminal.
 pub fn rawFrom(original: posix.termios) posix.termios {
     var t = original;
 

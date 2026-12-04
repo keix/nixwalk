@@ -2,7 +2,7 @@
 //!
 //! The poll set lives here rather than in tty.zig, because the loop waits on
 //! more than the terminal — the worker self-pipe and SIGWINCH join it as they
-//! land. See docs/tty.md §3.
+//! land.
 //!
 //! Note the line endings below. Raw mode clears OPOST, so the kernel no longer
 //! turns "\n" into "\r\n" on the way out; a bare "\n" moves down a line
