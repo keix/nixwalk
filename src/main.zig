@@ -128,5 +128,6 @@ fn loop(tty: *tty_mod.Tty) !void {
 test {
     _ = @import("terminal/ansi.zig");
     _ = @import("terminal/input.zig");
+    _ = @import("terminal/renderer.zig");
     _ = @import("terminal/tty.zig");
 }
