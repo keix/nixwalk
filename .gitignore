@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+result
+result-*
+docs/*
+DESIGN.md
