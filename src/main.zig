@@ -126,5 +126,6 @@ fn loop(tty: *tty_mod.Tty) !void {
 // list `zig build test` reports success having run nothing, so every module
 // has to be named here explicitly.
 test {
+    _ = @import("terminal/input.zig");
     _ = @import("terminal/tty.zig");
 }
