@@ -120,3 +120,11 @@ fn loop(tty: *tty_mod.Tty) !void {
 
     try tty.writeAll("\r\n");
 }
+
+// Zig collects test blocks only from files the test root actually references,
+// and an ordinary `@import` at the top of a file is not enough. Without this
+// list `zig build test` reports success having run nothing, so every module
+// has to be named here explicitly.
+test {
+    _ = @import("terminal/tty.zig");
+}

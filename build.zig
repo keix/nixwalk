@@ -22,8 +22,10 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run nixwalk");
     run_step.dependOn(&run_cmd.step);
 
-    // Test blocks in files reachable from the root source file are included,
-    // so this covers terminal/ and nix/ as they land.
+    // Only test blocks in files the root references are collected, and a
+    // plain @import does not count as a reference. New modules have to be
+    // added to the test block at the bottom of src/main.zig or their tests
+    // silently do not run.
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
