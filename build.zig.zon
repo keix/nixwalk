@@ -1,0 +1,14 @@
+.{
+    .name = .nixwalk,
+    .version = "0.1.0-dev",
+    .fingerprint = 0xc69b81315342013, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}
