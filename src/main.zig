@@ -139,6 +139,7 @@ test {
     _ = @import("terminal/tty.zig");
     _ = @import("theme.zig");
     _ = @import("keymap.zig");
+    _ = @import("views/graph.zig");
     _ = @import("views/inspector.zig");
     _ = @import("views/tree.zig");
 }

@@ -27,11 +27,11 @@ pub const Tab = enum {
         };
     }
 
-    /// Graph has nothing behind it yet. Switching to a view that does not
-    /// exist shows an empty panel and reads as a bug, so it is refused until
-    /// there is something to show.
+    /// Every tab is built now. Kept because a half-finished view should
+    /// refuse rather than show an empty panel, and the next one will want it.
     pub fn implemented(self: Tab) bool {
-        return self != .graph;
+        _ = self;
+        return true;
     }
 };
 
@@ -51,6 +51,14 @@ pub const Action = enum {
     toggle,
 
     copy_path,
+
+    /// Graph view: how many hops out from the focus to draw.
+    deeper,
+    shallower,
+    /// Graph view: follow referrers instead of references.
+    reverse,
+    /// Graph view: make the selected node the focus.
+    refocus,
 
     tab_tree,
     tab_graph,
@@ -79,6 +87,7 @@ pub const Binding = struct {
 };
 
 const tree_only: []const Tab = &.{.tree};
+const graph_only: []const Tab = &.{.graph};
 const detail_only: []const Tab = &.{.detail};
 
 pub const bindings = [_]Binding{
@@ -112,6 +121,40 @@ pub const bindings = [_]Binding{
         .in_footer = true,
     },
     .{ .keys = &.{.enter}, .action = .toggle, .label = "Toggle", .tabs = tree_only },
+    .{
+        .keys = &.{ .down, .{ .char = 'j' } },
+        .action = .move_down,
+        .label = "Select",
+        .tabs = graph_only,
+        .in_footer = true,
+    },
+    .{
+        .keys = &.{.enter},
+        .action = .refocus,
+        .label = "Focus here",
+        .tabs = graph_only,
+        .in_footer = true,
+    },
+    .{
+        .keys = &.{ .{ .char = '+' }, .{ .char = '=' } },
+        .action = .deeper,
+        .label = "Deeper",
+        .tabs = graph_only,
+        .in_footer = true,
+    },
+    .{
+        .keys = &.{.{ .char = '-' }},
+        .action = .shallower,
+        .label = "Shallower",
+        .tabs = graph_only,
+    },
+    .{
+        .keys = &.{.{ .char = 'r' }},
+        .action = .reverse,
+        .label = "Reverse",
+        .tabs = graph_only,
+        .in_footer = true,
+    },
     .{ .keys = &.{ .home, .{ .char = 'g' } }, .action = .to_top, .label = "Top" },
     .{ .keys = &.{ .end, .{ .char = 'G' } }, .action = .to_bottom, .label = "Bottom" },
     .{
@@ -132,7 +175,12 @@ pub const bindings = [_]Binding{
         .tabs = &.{ .graph, .detail },
         .in_footer = true,
     },
-    .{ .keys = &.{.{ .char = '2' }}, .action = .tab_graph, .label = "Graph" },
+    .{
+        .keys = &.{.{ .char = '2' }},
+        .action = .tab_graph,
+        .label = "Graph",
+        .tabs = &.{ .tree, .detail },
+    },
     .{
         .keys = &.{.{ .char = '3' }},
         .action = .tab_detail,

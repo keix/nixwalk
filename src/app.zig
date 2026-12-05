@@ -27,6 +27,7 @@ const theme_mod = @import("theme.zig");
 const keymap = @import("keymap.zig");
 const tree_mod = @import("views/tree.zig");
 const inspector_mod = @import("views/inspector.zig");
+const graph_view = @import("views/graph.zig");
 
 const Renderer = renderer_mod.Renderer;
 const Style = renderer_mod.Style;
@@ -77,6 +78,15 @@ pub const App = struct {
     offset: usize = 0,
     /// First visible entry in the detail view's reference lists.
     detail_offset: usize = 0,
+
+    /// The graph view's neighbourhood of the selected path. Rebuilt whenever
+    /// the selection, the depth or the direction changes.
+    layout: ?graph_view.Layout = null,
+    graph_focus: ?PathId = null,
+    graph_direction: graph_mod.Graph.Direction = .forward,
+    graph_depth: u16 = 2,
+    /// Which laid-out node the arrows are on, as an index into layout.nodes.
+    graph_selected: usize = 0,
 
     /// Everything worth saying about the selected path. Recomputed when the
     /// selection moves, because it costs a traversal and two sorts.
@@ -144,6 +154,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.layout) |*l| l.deinit();
         if (self.details) |*d| d.deinit();
         self.winch.deinit();
         self.tree.deinit();
@@ -257,6 +268,10 @@ pub const App = struct {
             .close => self.closeOrAscend(),
             .toggle => try self.toggleSelected(),
             .copy_path => self.copySelectedPath(),
+            .deeper => try self.changeDepth(1),
+            .shallower => try self.changeDepth(-1),
+            .reverse => try self.reverseDirection(),
+            .refocus => try self.refocusGraph(),
             .tab_tree => self.setTab(.tree),
             .tab_graph => self.setTab(.graph),
             .tab_detail => self.setTab(.detail),
@@ -274,6 +289,13 @@ pub const App = struct {
         self.tab = tab;
         self.detail_offset = 0;
         self.dirty = true;
+
+        if (tab == .graph) {
+            // The graph is always about the path the tree had selected, so
+            // entering it re-centres rather than resuming wherever it was.
+            self.graph_focus = self.selectedPath();
+            self.rebuildLayout() catch {};
+        }
     }
 
     pub fn selectedPath(self: *const App) ?PathId {
@@ -347,9 +369,110 @@ pub const App = struct {
         return self.tree.rowCount();
     }
 
+    // --- graph view ---------------------------------------------------
+
+    /// Width of a node's label column, and of the gutter the edges route
+    /// through. The gutter needs room for a vertical run plus a little
+    /// horizontal on each side of it.
+    const node_width = 20;
+    const gutter_width = 6;
+    const rank_stride = node_width + gutter_width;
+    /// Blank rows between nodes, so edges have somewhere to turn.
+    const slot_stride = 2;
+
+    fn changeDepth(self: *App, delta: i16) !void {
+        const wanted = std.math.clamp(
+            @as(i32, self.graph_depth) + delta,
+            graph_view.min_depth,
+            graph_view.max_depth,
+        );
+        if (wanted == self.graph_depth) return;
+
+        self.graph_depth = @intCast(wanted);
+        try self.rebuildLayout();
+        self.dirty = true;
+    }
+
+    fn reverseDirection(self: *App) !void {
+        self.graph_direction = switch (self.graph_direction) {
+            .forward => .reverse,
+            .reverse => .forward,
+        };
+        self.status = switch (self.graph_direction) {
+            .forward => "following references",
+            .reverse => "following referrers",
+        };
+        try self.rebuildLayout();
+        self.dirty = true;
+    }
+
+    /// Walks the graph by making the selected node the new centre, which is
+    /// the only way to get further than `depth` hops from where you started.
+    fn refocusGraph(self: *App) !void {
+        const layout = self.layout orelse return;
+        if (self.graph_selected >= layout.nodes.len) return;
+
+        const id = layout.nodes[self.graph_selected].id;
+        if (self.graph_focus != null and self.graph_focus.? == id) return;
+
+        self.graph_focus = id;
+        try self.rebuildLayout();
+        self.dirty = true;
+    }
+
+    /// How many nodes a rank can show at the current window height.
+    fn perRank(self: *const App) usize {
+        const height = self.listHeight();
+        if (height < slot_stride) return 1;
+        return @max(1, height / slot_stride);
+    }
+
+    fn rebuildLayout(self: *App) !void {
+        if (self.layout) |*l| {
+            l.deinit();
+            self.layout = null;
+        }
+
+        const focus = self.graph_focus orelse self.selectedPath() orelse return;
+        self.graph_focus = focus;
+
+        self.layout = graph_view.Layout.compute(
+            self.gpa,
+            self.store,
+            self.graph,
+            focus,
+            self.graph_direction,
+            self.graph_depth,
+            self.perRank(),
+        ) catch null;
+
+        // Keep the cursor on the focus after a rebuild, since that is the
+        // node the new picture is about.
+        self.graph_selected = if (self.layout) |l| l.indexOf(focus) orelse 0 else 0;
+    }
+
+    fn moveGraphSelection(self: *App, delta: isize) void {
+        const layout = self.layout orelse return;
+        if (layout.nodes.len == 0) return;
+
+        const last: isize = @intCast(layout.nodes.len - 1);
+        const target = std.math.clamp(
+            @as(isize, @intCast(self.graph_selected)) + delta,
+            0,
+            last,
+        );
+        const next: usize = @intCast(target);
+        if (next == self.graph_selected) return;
+
+        self.graph_selected = next;
+        self.dirty = true;
+    }
+
     /// In the detail view the arrows scroll the reference lists; in the tree
     /// they move the selection.
     fn moveBy(self: *App, delta: isize) void {
+        if (self.tab == .graph) return self.moveGraphSelection(delta);
+
         if (self.tab == .detail) {
             const longest = self.detailListLength();
             if (longest == 0) return;
@@ -473,7 +596,8 @@ pub const App = struct {
         self.drawHeader();
 
         switch (self.tab) {
-            .tree, .graph => {
+            .graph => self.drawGraph(),
+            .tree => {
                 self.scrollToSelection();
                 const split = self.splitColumn();
                 self.drawTree(if (split) |s| s else r.cols);
@@ -693,6 +817,156 @@ pub const App = struct {
 
         if (p.deriver) |deriver| {
             row = self.field(row, col, width, "Deriver", basename(deriver));
+        }
+    }
+
+    fn drawGraph(self: *App) void {
+        const r = &self.renderer;
+
+        const layout = self.layout orelse {
+            _ = r.text(header_rows, 0, "nothing selected", self.theme.dim);
+            return;
+        };
+
+        // Edges first, so a label always wins the cell it shares with a line.
+        for (layout.edges) |edge| self.drawGraphEdge(layout, edge);
+
+        for (layout.nodes, 0..) |node, i| {
+            const origin = self.nodeOrigin(node);
+            if (origin.row + footer_rows >= r.rows or origin.col >= r.cols) continue;
+
+            const p = self.store.get(node.id);
+            const is_focus = node.id == layout.focus;
+            const is_selected = i == self.graph_selected;
+
+            const style = if (is_selected)
+                self.theme.selected
+            else if (is_focus)
+                self.theme.title
+            else
+                self.theme.text;
+
+            const width = @min(node_width, r.cols - origin.col);
+            r.fill(origin.row, origin.col, origin.col + width, style);
+
+            // Clipped to the column, not to the screen. A name wider than
+            // the column would otherwise run across the gutter and land on
+            // top of the next rank — nixos-system's name is 43 characters.
+            const room = width -| 1;
+            _ = r.text(origin.row, origin.col, p.name[0..@min(p.name.len, room)], style);
+        }
+
+        self.drawGraphLegend(layout);
+    }
+
+    const Origin = struct { row: u16, col: u16 };
+
+    fn nodeOrigin(self: *const App, node: graph_view.Node) Origin {
+        _ = self;
+        return .{
+            .row = header_rows + node.slot * slot_stride,
+            .col = node.rank * rank_stride,
+        };
+    }
+
+    /// Orthogonal routing: out of the source's right edge, along to the
+    /// middle of the gutter, down or up to the target's row, then in to its
+    /// left edge. Simple enough to be obviously correct, and the gutter gives
+    /// the vertical run somewhere to live.
+    fn drawGraphEdge(self: *App, layout: graph_view.Layout, edge: graph_view.Edge) void {
+        const r = &self.renderer;
+
+        const from = self.nodeOrigin(layout.nodes[edge.from]);
+        const to = self.nodeOrigin(layout.nodes[edge.to]);
+
+        const start_col = from.col + node_width;
+        const end_col = to.col;
+        if (end_col <= start_col or end_col > r.cols) return;
+        if (from.row + footer_rows >= r.rows or to.row + footer_rows >= r.rows) return;
+
+        const turn = start_col + (end_col - start_col) / 2;
+
+        const horizontal = line_left | line_right;
+
+        var col = start_col;
+        while (col < turn) : (col += 1) self.addLine(from.row, col, horizontal);
+
+        col = turn + 1;
+        while (col < end_col) : (col += 1) self.addLine(to.row, col, horizontal);
+
+        if (from.row == to.row) {
+            self.addLine(from.row, turn, horizontal);
+            return;
+        }
+
+        const top = @min(from.row, to.row);
+        const bottom = @max(from.row, to.row);
+
+        var row = top + 1;
+        while (row < bottom) : (row += 1) self.addLine(row, turn, line_up | line_down);
+
+        // The corners: each end joins its horizontal run to the vertical.
+        const from_turn: u4 = if (from.row == top) line_down else line_up;
+        const to_turn: u4 = if (to.row == top) line_down else line_up;
+        self.addLine(from.row, turn, line_left | from_turn);
+        self.addLine(to.row, turn, line_right | to_turn);
+    }
+
+    const line_up: u4 = 1;
+    const line_down: u4 = 2;
+    const line_left: u4 = 4;
+    const line_right: u4 = 8;
+
+    /// Adds line segments to a cell, merging with whatever is already there.
+    /// Two edges crossing in the gutter produce a junction rather than one
+    /// overwriting the other.
+    fn addLine(self: *App, row: u16, col: u16, directions: u4) void {
+        const r = &self.renderer;
+        if (row >= r.rows or col >= r.cols) return;
+
+        const existing = r.back[@as(usize, row) * r.cols + col];
+        const merged = directions | lineMask(existing.codepoint);
+
+        r.put(row, col, .{
+            .codepoint = lineGlyph(merged),
+            .fg = self.theme.separator.fg,
+            .bg = self.theme.separator.bg,
+        });
+    }
+
+    fn drawGraphLegend(self: *App, layout: graph_view.Layout) void {
+        const r = &self.renderer;
+        if (r.rows < header_rows + 2) return;
+
+        const row = r.rows - footer_rows;
+        var buf: [160]u8 = undefined;
+
+        const following = switch (layout.direction) {
+            .forward => "references",
+            .reverse => "referrers",
+        };
+
+        const dropped = layout.totalDropped();
+        const text = std.fmt.bufPrint(
+            &buf,
+            "depth {d} · following {s} · {d} nodes{s}",
+            .{ layout.depth, following, layout.nodes.len, "" },
+        ) catch return;
+        var col = r.text(row, 0, text, self.theme.dim);
+
+        // What the picture is leaving out, said out loud. A graph that
+        // silently drops nodes or edges is a graph you cannot trust.
+        if (dropped > 0) {
+            const note = std.fmt.bufPrint(&buf, " · {d} too many to draw", .{dropped}) catch return;
+            col += r.text(row, col, note, self.theme.accent);
+        }
+        if (layout.undrawn_edges > 0) {
+            const note = std.fmt.bufPrint(
+                &buf,
+                " · {d} edges not between ranks",
+                .{layout.undrawn_edges},
+            ) catch return;
+            _ = r.text(row, col, note, self.theme.accent);
         }
     }
 
@@ -966,6 +1240,44 @@ pub const App = struct {
     }
 };
 
+/// Box-drawing as a set of directions, so two lines meeting in one cell make
+/// a junction instead of one replacing the other. Bits are up, down, left,
+/// right.
+fn lineGlyph(mask: u4) u21 {
+    return switch (mask) {
+        0 => ' ',
+        1, 2, 3 => '│',
+        4, 8, 12 => '─',
+        6 => '┐',
+        5 => '┘',
+        10 => '┌',
+        9 => '└',
+        7 => '┤',
+        11 => '├',
+        13 => '┴',
+        14 => '┬',
+        15 => '┼',
+    };
+}
+
+fn lineMask(glyph: u21) u4 {
+    return switch (glyph) {
+        '│' => 3,
+        '─' => 12,
+        '┐' => 6,
+        '┘' => 5,
+        '┌' => 10,
+        '└' => 9,
+        '┤' => 7,
+        '├' => 11,
+        '┴' => 13,
+        '┬' => 14,
+        '┼' => 15,
+        // Anything else is not a line, so there is nothing to merge with.
+        else => 0,
+    };
+}
+
 /// Columns a string occupies, which is its codepoint count — the renderer
 /// gives every codepoint one cell. Not its byte length, and not yet its true
 /// display width, since wide characters are still out of scope.
@@ -1120,6 +1432,7 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         const gpa = testing.allocator;
+        if (self.app.layout) |*l| l.deinit();
         if (self.app.details) |*d| d.deinit();
         self.app.tree.deinit();
         self.app.renderer.deinit();
@@ -1308,23 +1621,28 @@ test "an empty reference list says none rather than nothing" {
     try testing.expect(screenContains(&f.app, "none"));
 }
 
-test "the graph tab refuses, and says so" {
+test "every tab is reachable now" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
     try f.app.handleKey(.{ .char = '2' });
-    try testing.expectEqual(Tab.tree, f.app.tab);
-    try testing.expect(f.app.status != null);
+    try testing.expectEqual(Tab.graph, f.app.tab);
+    try testing.expect(f.app.status == null);
 
-    f.app.draw();
-    try testing.expect(screenContains(&f.app, "not built yet"));
+    try f.app.handleKey(.{ .char = '1' });
+    try testing.expectEqual(Tab.tree, f.app.tab);
+
+    try f.app.handleKey(.{ .char = '3' });
+    try testing.expectEqual(Tab.detail, f.app.tab);
 }
 
 test "the status clears on the next keystroke" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
+    // Reversing the graph direction reports what it is now following.
     try f.app.handleKey(.{ .char = '2' });
+    try f.app.handleKey(.{ .char = 'r' });
     try testing.expect(f.app.status != null);
 
     try f.app.handleKey(.down);
@@ -1629,4 +1947,213 @@ test "the help box covers what is under it" {
     // divider showing through.
     const covered = f.app.renderer.back[@as(usize, 15) * 110 + divider].codepoint;
     try testing.expect(covered != '│');
+}
+
+test "line glyphs round-trip through their direction mask" {
+    const masks = [_]u4{ 0, 3, 12, 6, 5, 10, 9, 7, 11, 13, 14, 15 };
+    for (masks) |mask| {
+        try testing.expectEqual(mask, lineMask(lineGlyph(mask)));
+    }
+
+    // A single direction still draws a line, and reads back as the pair.
+    try testing.expectEqual(@as(u21, '│'), lineGlyph(1));
+    try testing.expectEqual(@as(u21, '─'), lineGlyph(8));
+
+    // Anything that is not a line contributes nothing to a merge.
+    try testing.expectEqual(@as(u4, 0), lineMask('x'));
+    try testing.expectEqual(@as(u4, 0), lineMask(' '));
+}
+
+test "two lines crossing a cell make a junction" {
+    const f = try Fixture.init(40, 10, test_json);
+    defer f.deinit();
+
+    f.app.addLine(5, 5, 12); // ─
+    try testing.expectEqual(@as(u21, '─'), f.app.renderer.back[5 * 40 + 5].codepoint);
+
+    f.app.addLine(5, 5, 3); // │ over the top
+    try testing.expectEqual(@as(u21, '┼'), f.app.renderer.back[5 * 40 + 5].codepoint);
+}
+
+test "the graph tab centres on whatever the tree had selected" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    const selected = f.app.selectedPath().?;
+
+    try f.app.handleKey(.{ .char = '2' });
+    try testing.expectEqual(Tab.graph, f.app.tab);
+    try testing.expectEqual(selected, f.app.graph_focus.?);
+    try testing.expect(f.app.layout != null);
+}
+
+test "the graph draws the focus and its neighbours" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+
+    // root at rank 0, its two children at rank 1, shared at rank 2.
+    try testing.expect(screenContains(&f.app, "root-1.0"));
+    try testing.expect(screenContains(&f.app, "big-1.0"));
+    try testing.expect(screenContains(&f.app, "small-1.0"));
+    try testing.expect(screenContains(&f.app, "shared-1.0"));
+
+    // And says what it is showing.
+    try testing.expect(screenContains(&f.app, "depth 2"));
+    try testing.expect(screenContains(&f.app, "following references"));
+}
+
+test "edges are drawn between the ranks" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+
+    // The gutter between rank 0 and rank 1 has to contain line glyphs.
+    var found = false;
+    var row: u16 = 0;
+    while (row < 24) : (row += 1) {
+        var col: u16 = App.node_width;
+        while (col < App.node_width + App.gutter_width) : (col += 1) {
+            if (lineMask(f.app.renderer.back[@as(usize, row) * 120 + col].codepoint) != 0) {
+                found = true;
+            }
+        }
+    }
+    try testing.expect(found);
+}
+
+test "+ and - change the depth, within limits" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    try testing.expectEqual(@as(u16, 2), f.app.graph_depth);
+
+    try f.app.handleKey(.{ .char = '-' });
+    try testing.expectEqual(@as(u16, 1), f.app.graph_depth);
+    // shared is two hops away, so it drops out.
+    f.app.draw();
+    try testing.expect(!screenContains(&f.app, "shared-1.0"));
+
+    // Clamped at the bottom.
+    try f.app.handleKey(.{ .char = '-' });
+    try testing.expectEqual(@as(u16, 1), f.app.graph_depth);
+
+    var i: usize = 0;
+    while (i < 10) : (i += 1) try f.app.handleKey(.{ .char = '+' });
+    try testing.expectEqual(@as(u16, graph_view.max_depth), f.app.graph_depth);
+}
+
+test "r follows referrers instead, and says so" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    // Focus on shared, which has two referrers and no references.
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    f.app.moveTo(2);
+    try testing.expectEqualStrings("shared-1.0", f.selectedName());
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+    // Forwards there is nothing past shared.
+    try testing.expect(!screenContains(&f.app, "big-1.0"));
+
+    try f.app.handleKey(.{ .char = 'r' });
+    f.app.draw();
+    try testing.expect(screenContains(&f.app, "following referrers"));
+    try testing.expect(screenContains(&f.app, "big-1.0"));
+    try testing.expect(screenContains(&f.app, "small-1.0"));
+}
+
+test "Enter re-centres the graph on the selected node" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    const started_on = f.app.graph_focus.?;
+
+    try f.app.handleKey(.down);
+    const moved_to = f.app.layout.?.nodes[f.app.graph_selected].id;
+    try testing.expect(moved_to != started_on);
+
+    try f.app.handleKey(.enter);
+    try testing.expectEqual(moved_to, f.app.graph_focus.?);
+    // The cursor follows the focus, since that is what the picture is about.
+    try testing.expectEqual(moved_to, f.app.layout.?.nodes[f.app.graph_selected].id);
+}
+
+test "the graph says what it could not draw" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+
+    // big->shared and small->shared both land inside rank 1 to rank 2, so
+    // they are drawable; nothing should be reported here.
+    try testing.expect(!screenContains(&f.app, "not between ranks"));
+
+    // A one-deep view cuts the second rank off, and the edges with it.
+    try f.app.handleKey(.{ .char = '-' });
+    f.app.draw();
+    try testing.expect(screenContains(&f.app, "depth 1"));
+}
+
+test "the graph tab with nothing selected says so" {
+    const f = try Fixture.init(120, 24, "{}");
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+    try testing.expect(screenContains(&f.app, "nothing selected"));
+}
+
+test "a tiny window does not break the graph" {
+    const f = try Fixture.init(20, 6, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+    try f.app.handleKey(.{ .char = '+' });
+    f.app.draw();
+}
+
+test "a long node name is clipped to its column, not to the screen" {
+    const json =
+        \\{
+        \\  "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a-name-far-too-long-to-fit-in-a-column-1.0": {
+        \\    "narSize": 10,
+        \\    "references": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-child-1.0"]
+        \\  },
+        \\  "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-child-1.0": {"narSize": 1, "references": []}
+        \\}
+    ;
+
+    const f = try Fixture.init(120, 24, json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '2' });
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+    const row = rowText(&f.app, App.header_rows, &buf);
+
+    // The child is still where its own column puts it, rather than being
+    // overwritten by the long name beside it.
+    try testing.expect(std.mem.indexOf(u8, row, "child-1.0") != null);
+
+    // Nothing of the long name reaches past its own column.
+    const column_end = App.node_width;
+    var col: u16 = column_end;
+    while (col < column_end + App.gutter_width) : (col += 1) {
+        const cell = f.app.renderer.back[@as(usize, App.header_rows) * 120 + col];
+        const is_line_or_blank = lineMask(cell.codepoint) != 0 or cell.codepoint == ' ';
+        try testing.expect(is_line_or_blank);
+    }
 }

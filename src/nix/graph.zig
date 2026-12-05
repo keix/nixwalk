@@ -136,7 +136,7 @@ pub const Graph = struct {
         /// Follow referrers: what depends on this.
         reverse,
 
-        fn neighbors(self: Direction, graph: *const Graph, id: PathId) []const PathId {
+        pub fn neighbors(self: Direction, graph: *const Graph, id: PathId) []const PathId {
             return switch (self) {
                 .forward => graph.references(id),
                 .reverse => graph.referrers(id),

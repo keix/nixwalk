@@ -37,7 +37,9 @@ Press `?` in the app for the same list, filtered to the view you are in.
 | `↓` `j` / `↑` `k` | move the selection, or scroll the lists in Detail |
 | `→` `l` | open a node, or step into an open one |
 | `←` `h` | close a node, or step out to its parent |
-| `Enter` | toggle |
+| `Enter` | toggle a tree node, or re-centre the graph on the selected one |
+| `+` `-` | how far out the graph reaches |
+| `r` | turn the graph round: referrers instead of references |
 | `Home` `g` / `End` `G` | first / last |
 | `PgDn` `C-d` / `PgUp` `C-u` | half a page |
 | `y` | copy the selected store path (OSC 52) |
@@ -66,7 +68,14 @@ Sizes are NAR sizes — the size of the serialized archive, which is not the sam
 as the space a path occupies on disk. On the machine this was written on the
 whole store is 20.6 GiB of NAR against 29 GiB on disk.
 
-**Graph** is not built yet.
+**Graph** draws the neighbourhood of one path in ranks by distance, so a
+shared library appears once however many ways there are to reach it. `+` and
+`-` change how far out it goes, `r` turns it round to follow referrers, and
+Enter re-centres on the selected node, which is how you get further out than
+the depth allows.
+
+It says what it could not draw: nodes that did not fit in a rank, and edges
+that do not run between consecutive ranks and so have nowhere to be drawn.
 
 ## Building
 
