@@ -51,6 +51,7 @@ pub fn main() !void {
 // has to be named here explicitly.
 test {
     _ = @import("app.zig");
+    _ = @import("nix/graph.zig");
     _ = @import("nix/store.zig");
     _ = @import("terminal/ansi.zig");
     _ = @import("terminal/input.zig");
