@@ -8,6 +8,8 @@
 //! it joins the poll set as an ordinary readable descriptor, so there is no
 //! EINTR path to get right and no handler writing to global state. This is
 //! Linux-only, as is the TIOCGWINSZ path in tty.zig.
+//!
+//! The tree decides what rows exist; this file decides what they look like.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +23,7 @@ const tty_mod = @import("terminal/tty.zig");
 const store_mod = @import("nix/store.zig");
 const graph_mod = @import("nix/graph.zig");
 const theme_mod = @import("theme.zig");
+const tree_mod = @import("views/tree.zig");
 
 const Renderer = renderer_mod.Renderer;
 const Style = renderer_mod.Style;
@@ -29,6 +32,7 @@ const Store = store_mod.Store;
 const Graph = graph_mod.Graph;
 const PathId = graph_mod.PathId;
 const Theme = theme_mod.Theme;
+const Tree = tree_mod.Tree;
 
 pub const version = "0.1.0-dev";
 
@@ -36,6 +40,10 @@ pub const version = "0.1.0-dev";
 /// user pressed Escape on its own. Long enough for a sequence to arrive split
 /// across reads, short enough that Escape does not feel stuck.
 const escape_timeout_ms = 25;
+
+/// Columns a nesting level costs: two for the branch glyph, one to separate it
+/// from the next.
+const indent_width = 3;
 
 const Tab = enum {
     tree,
@@ -61,17 +69,15 @@ pub const App = struct {
 
     store: *const Store,
     graph: *const Graph,
+    tree: Tree,
     /// What the store was loaded from, for the header.
     scope_label: []const u8,
 
-    /// Paths in display order. The store's own order is by digest, which is
-    /// effectively random; largest first puts something worth reading at the
-    /// top.
-    order: []PathId,
-    /// NAR total over `order`, not over the whole store. Derivations are
-    /// filtered out of the list, so summing the store would print a size for
-    /// paths the header says are not there.
-    order_bytes: u64,
+    /// Header totals, over the paths the tree can actually reach. Derivations
+    /// are excluded from the tree, so including them here would print a size
+    /// for paths the header says are not there.
+    scope_paths: usize,
+    scope_bytes: u64,
 
     tab: Tab = .tree,
     selected: usize = 0,
@@ -101,10 +107,18 @@ pub const App = struct {
         var r = try Renderer.init(gpa, size.cols, size.rows);
         errdefer r.deinit();
 
-        const order = try sortedBySize(gpa, store);
-        errdefer gpa.free(order);
+        var tree = try Tree.init(gpa, store, graph);
+        errdefer tree.deinit();
 
         const winch = try Winch.init();
+
+        var paths: usize = 0;
+        var bytes: u64 = 0;
+        for (store.paths) |p| {
+            if (p.isDerivation()) continue;
+            paths += 1;
+            bytes += p.nar_size;
+        }
 
         var app: App = .{
             .gpa = gpa,
@@ -114,9 +128,10 @@ pub const App = struct {
             .theme = Theme.forTerminal(color),
             .store = store,
             .graph = graph,
+            .tree = tree,
             .scope_label = scope_label,
-            .order = order,
-            .order_bytes = totalOf(store, order),
+            .scope_paths = paths,
+            .scope_bytes = bytes,
         };
         app.refreshSelection();
         return app;
@@ -124,42 +139,8 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         self.winch.deinit();
-        self.gpa.free(self.order);
+        self.tree.deinit();
         self.renderer.deinit();
-    }
-
-    /// Derivations are build recipes rather than build results, and they are
-    /// three quarters of a full store. Leaving them out by default is the
-    /// difference between a list of packages and a list of mostly noise.
-    fn sortedBySize(gpa: std.mem.Allocator, store: *const Store) ![]PathId {
-        var ids: std.ArrayList(PathId) = .empty;
-        defer ids.deinit(gpa);
-        try ids.ensureTotalCapacity(gpa, store.paths.len);
-
-        for (store.paths, 0..) |p, i| {
-            if (p.isDerivation()) continue;
-            ids.appendAssumeCapacity(@intCast(i));
-        }
-
-        const order = try ids.toOwnedSlice(gpa);
-        std.mem.sort(PathId, order, store, struct {
-            fn larger(s: *const Store, a: PathId, b: PathId) bool {
-                if (s.paths[a].nar_size != s.paths[b].nar_size) {
-                    return s.paths[a].nar_size > s.paths[b].nar_size;
-                }
-                // Ties broken by name so the order does not wobble between
-                // runs on a store where many paths share a size.
-                return std.mem.lessThan(u8, s.paths[a].name, s.paths[b].name);
-            }
-        }.larger);
-
-        return order;
-    }
-
-    fn totalOf(store: *const Store, order: []const PathId) u64 {
-        var total: u64 = 0;
-        for (order) |id| total += store.paths[id].nar_size;
-        return total;
     }
 
     pub fn run(self: *App) !void {
@@ -180,7 +161,7 @@ pub const App = struct {
 
             if (ready == 0) {
                 self.parser.timeout();
-                self.drainKeys();
+                try self.drainKeys();
                 continue;
             }
 
@@ -214,22 +195,25 @@ pub const App = struct {
         while (rest.len > 0) {
             const used = self.parser.feed(rest);
             rest = rest[used..];
-            self.drainKeys();
+            try self.drainKeys();
             if (used == 0) break;
         }
     }
 
-    fn drainKeys(self: *App) void {
-        while (self.parser.next()) |key| self.handleKey(key);
+    fn drainKeys(self: *App) !void {
+        while (self.parser.next()) |key| try self.handleKey(key);
     }
 
-    fn handleKey(self: *App, key: input.Key) void {
+    fn handleKey(self: *App, key: input.Key) !void {
         const half_page: isize = @intCast(@max(1, self.listHeight() / 2));
 
         switch (key) {
             .ctrl_c => self.quit = true,
             .up => self.moveBy(-1),
             .down => self.moveBy(1),
+            .right => try self.openOrDescend(),
+            .left => self.closeOrAscend(),
+            .enter => try self.toggleSelected(),
             .home => self.moveTo(0),
             .end => self.moveTo(self.rowCount() -| 1),
             .page_up => self.moveBy(-half_page),
@@ -238,6 +222,8 @@ pub const App = struct {
                 'q' => self.quit = true,
                 'j' => self.moveBy(1),
                 'k' => self.moveBy(-1),
+                'l' => try self.openOrDescend(),
+                'h' => self.closeOrAscend(),
                 'g' => self.moveTo(0),
                 'G' => self.moveTo(self.rowCount() -| 1),
                 '1' => self.setTab(.tree),
@@ -262,8 +248,52 @@ pub const App = struct {
         self.dirty = true;
     }
 
+    /// Open a closed node, or step into an already-open one. The same
+    /// behaviour a file browser has, so the key does something useful either
+    /// way rather than nothing on the second press.
+    fn openOrDescend(self: *App) !void {
+        if (self.rowCount() == 0) return;
+
+        const row = self.tree.row(self.selected);
+        if (row.expandable and !row.expanded) {
+            try self.tree.expand(row.node);
+            try self.tree.rebuild();
+            self.dirty = true;
+            return;
+        }
+        if (row.expanded) self.moveBy(1);
+    }
+
+    /// Close an open node, or step out to the parent of a closed one.
+    fn closeOrAscend(self: *App) void {
+        if (self.rowCount() == 0) return;
+
+        const row = self.tree.row(self.selected);
+        if (row.expanded) {
+            self.tree.collapse(row.node);
+            self.tree.rebuild() catch return;
+            self.dirty = true;
+            return;
+        }
+
+        const parent = self.tree.parentOf(row.node) orelse return;
+        const index = self.tree.indexOfNode(parent) orelse return;
+        self.moveTo(index);
+    }
+
+    fn toggleSelected(self: *App) !void {
+        if (self.rowCount() == 0) return;
+
+        const row = self.tree.row(self.selected);
+        if (!row.expandable) return;
+
+        try self.tree.toggle(row.node);
+        try self.tree.rebuild();
+        self.dirty = true;
+    }
+
     fn rowCount(self: *const App) usize {
-        return self.order.len;
+        return self.tree.rowCount();
     }
 
     fn moveBy(self: *App, delta: isize) void {
@@ -296,7 +326,7 @@ pub const App = struct {
             return;
         }
 
-        const id = self.order[self.selected];
+        const id = self.tree.row(self.selected).id;
         var set = self.graph.closure(self.gpa, &.{id}, .forward) catch {
             // Out of memory for a 2 KB bit set means the machine is in
             // trouble; showing nothing is better than refusing to draw.
@@ -318,7 +348,7 @@ pub const App = struct {
     }
 
     /// Where the list stops and the inspector starts. Below a threshold there
-    /// is no room for two panels, so the list takes the whole width and the
+    /// is no room for two panels, so the tree takes the whole width and the
     /// inspector waits for a wider window.
     fn splitColumn(self: *const App) ?u16 {
         const minimum_for_two_panes = 80;
@@ -358,11 +388,16 @@ pub const App = struct {
         var row: u16 = 0;
         while (row < r.rows) : (row += 1) r.fill(row, 0, r.cols, self.theme.text);
 
+        // Clamped here rather than on every key, because a resize can leave
+        // the selection past the end without any key being pressed.
+        if (self.rowCount() > 0 and self.selected >= self.rowCount()) {
+            self.selected = self.rowCount() - 1;
+        }
         self.scrollToSelection();
 
         self.drawHeader();
         const split = self.splitColumn();
-        self.drawList(if (split) |s| s else r.cols);
+        self.drawTree(if (split) |s| s else r.cols);
         if (split) |s| {
             self.drawDivider(s);
             self.drawInspector(s + 2);
@@ -381,8 +416,8 @@ pub const App = struct {
         var buf: [160]u8 = undefined;
         const subtitle = std.fmt.bufPrint(&buf, "{s} — {d} paths, {f}", .{
             self.scope_label,
-            self.rowCount(),
-            Bytes{ .value = self.order_bytes },
+            self.scope_paths,
+            Bytes{ .value = self.scope_bytes },
         }) catch self.scope_label;
         _ = r.text(1, 0, subtitle, self.theme.dim);
 
@@ -440,15 +475,19 @@ pub const App = struct {
         }
     }
 
-    fn drawList(self: *App, width: u16) void {
+    /// Size gutter, right-aligned, so a column of numbers reads as a column.
+    const gutter = 12;
+
+    fn drawTree(self: *App, width: u16) void {
         const r = &self.renderer;
         const height = self.listHeight();
 
         var i: usize = 0;
         while (i < height and self.offset + i < self.rowCount()) : (i += 1) {
             const index = self.offset + i;
-            const row: u16 = @intCast(header_rows + i);
-            const p = self.store.get(self.order[index]);
+            const screen_row: u16 = @intCast(header_rows + i);
+            const node = self.tree.row(index);
+            const p = self.store.get(node.id);
             const is_selected = index == self.selected;
             const style = if (is_selected) self.theme.selected else self.theme.text;
 
@@ -457,30 +496,77 @@ pub const App = struct {
                 Bytes{ .value = p.nar_size },
             }) catch "?";
 
-            // Sizes right-aligned in a fixed gutter, so the digits line up and
-            // the column reads as a column.
-            const gutter = 12;
             if (size.len < gutter) {
-                _ = r.text(row, @intCast(gutter - size.len), size, if (is_selected)
-                    style
-                else
-                    self.theme.number);
+                _ = r.text(
+                    screen_row,
+                    @intCast(gutter - size.len),
+                    size,
+                    if (is_selected) style else self.theme.number,
+                );
             }
 
-            _ = r.text(row, gutter + 2, p.name, style);
+            const name_col = self.drawBranch(screen_row, node, is_selected);
+            _ = r.text(screen_row, name_col, p.name, style);
+
+            if (node.repeat) {
+                // Already drawn somewhere above. The marker is the point of
+                // the tree view: it says this library is shared, not that the
+                // row is a duplicate to be ignored.
+                const after = name_col + @as(u16, @intCast(p.name.len));
+                _ = r.text(screen_row, after + 1, "↻", if (is_selected)
+                    style
+                else
+                    self.theme.accent);
+            }
+
             if (is_selected) {
-                _ = r.text(row, 0, "›", self.theme.accent);
-                r.fill(row, 0, width, style);
-                _ = r.text(row, 0, "›", style);
+                // Redrawn after the fill, so the glyphs keep their shape
+                // while the whole row takes the selection background.
+                r.fill(screen_row, 0, width, style);
             }
         }
+    }
+
+    /// Draws the guides and the branch glyph, and returns the column the name
+    /// starts at.
+    fn drawBranch(self: *App, screen_row: u16, node: tree_mod.Row, is_selected: bool) u16 {
+        const r = &self.renderer;
+        const line_style = if (is_selected) self.theme.selected else self.theme.separator;
+        const marker_style = if (is_selected) self.theme.selected else self.theme.accent;
+
+        var col: u16 = gutter + 2;
+
+        // Ancestor columns: a vertical line where that ancestor still has
+        // siblings below it, blank where it was the last one.
+        var depth: u16 = 0;
+        while (depth + 1 < node.depth) : (depth += 1) {
+            const clear = depth < tree_mod.max_guide_depth and
+                (node.guides >> @intCast(depth)) & 1 != 0;
+            if (!clear) _ = r.text(screen_row, col, "│", line_style);
+            col += indent_width;
+        }
+
+        if (node.depth > 0) {
+            _ = r.text(screen_row, col, if (node.last_sibling) "└─" else "├─", line_style);
+            col += indent_width;
+        }
+
+        const marker = if (!node.expandable)
+            "  "
+        else if (node.expanded)
+            "▼ "
+        else
+            "▶ ";
+        _ = r.text(screen_row, col, marker, marker_style);
+
+        return col + 2;
     }
 
     fn drawInspector(self: *App, col: u16) void {
         const r = &self.renderer;
         if (self.rowCount() == 0 or col >= r.cols) return;
 
-        const id = self.order[self.selected];
+        const id = self.tree.row(self.selected).id;
         const p = self.store.get(id);
         const width = r.cols - col;
 
@@ -490,46 +576,37 @@ pub const App = struct {
 
         var buf: [160]u8 = undefined;
 
-        row = self.field(row, col, width, "Store path", p.path, &buf);
+        row = self.field(row, col, width, "Store path", p.path);
         row = self.field(row, col, width, "NAR size", std.fmt.bufPrint(&buf, "{f}", .{
             Bytes{ .value = p.nar_size },
-        }) catch "?", &buf);
+        }) catch "?");
 
         var closure_buf: [64]u8 = undefined;
         const closure = std.fmt.bufPrint(&closure_buf, "{f} over {d} paths", .{
             Bytes{ .value = self.selection_closure_bytes },
             self.selection_closure_paths,
         }) catch "?";
-        row = self.field(row, col, width, "Closure", closure, &buf);
+        row = self.field(row, col, width, "Closure", closure);
 
         row = self.field(row, col, width, "References", std.fmt.bufPrint(&buf, "{d}", .{
             self.graph.references(id).len,
-        }) catch "?", &buf);
+        }) catch "?");
 
         // Referrers are counted within what was loaded. Saying so is the
         // difference between a fact and a wrong number: in closure scope this
         // is not the store-wide count.
         row = self.field(row, col, width, "Referrers", std.fmt.bufPrint(&buf, "{d} (in scope)", .{
             self.graph.referrers(id).len,
-        }) catch "?", &buf);
+        }) catch "?");
 
         if (p.deriver) |d| {
-            row = self.field(row, col, width, "Deriver", basename(d), &buf);
+            row = self.field(row, col, width, "Deriver", basename(d));
         }
     }
 
     /// One "label  value" line, wrapped onto continuation lines when the value
     /// is longer than the panel. Returns the next free row.
-    fn field(
-        self: *App,
-        row: u16,
-        col: u16,
-        width: u16,
-        label: []const u8,
-        value: []const u8,
-        scratch: []u8,
-    ) u16 {
-        _ = scratch;
+    fn field(self: *App, row: u16, col: u16, width: u16, label: []const u8, value: []const u8) u16 {
         const r = &self.renderer;
         if (row + footer_rows >= r.rows) return row;
 
@@ -557,14 +634,19 @@ pub const App = struct {
         if (r.rows < footer_rows) return;
 
         const row = r.rows - 1;
-        _ = r.text(row, 0, "↑↓ Move   g/G Top/Bottom   q Quit", self.theme.dim);
+        _ = r.text(
+            row,
+            0,
+            "↑↓ Move   → Open   ← Close   Enter Toggle   q Quit",
+            self.theme.dim,
+        );
 
         if (self.store.unresolved_references > 0) {
             var buf: [64]u8 = undefined;
             const warning = std.fmt.bufPrint(&buf, "{d} unresolved references", .{
                 self.store.unresolved_references,
             }) catch return;
-            if (warning.len + 40 < r.cols) {
+            if (warning.len + 56 < r.cols) {
                 _ = r.text(row, @intCast(r.cols - warning.len), warning, self.theme.accent);
             }
         }
@@ -651,24 +733,27 @@ const Winch = struct {
 
 const testing = std.testing;
 
+/// root -> {big, small}; both -> shared. The shape that makes the repeat
+/// marker and per-occurrence expansion observable.
 const test_json =
     \\{
-    \\  "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app-1.0": {
-    \\    "narSize": 300,
-    \\    "references": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-libc-2.40"]
+    \\  "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-root-1.0": {
+    \\    "narSize": 10,
+    \\    "references": [
+    \\      "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big-1.0",
+    \\      "/nix/store/cccccccccccccccccccccccccccccccc-small-1.0"
+    \\    ]
     \\  },
-    \\  "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-libc-2.40": {
-    \\    "narSize": 200,
-    \\    "references": []
+    \\  "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big-1.0": {
+    \\    "narSize": 500,
+    \\    "references": ["/nix/store/dddddddddddddddddddddddddddddddd-shared-1.0"]
     \\  },
-    \\  "/nix/store/cccccccccccccccccccccccccccccccc-tiny-0.1": {
+    \\  "/nix/store/cccccccccccccccccccccccccccccccc-small-1.0": {
     \\    "narSize": 100,
-    \\    "references": []
+    \\    "references": ["/nix/store/dddddddddddddddddddddddddddddddd-shared-1.0"]
     \\  },
-    \\  "/nix/store/dddddddddddddddddddddddddddddddd-app-1.0.drv": {
-    \\    "narSize": 999,
-    \\    "references": []
-    \\  }
+    \\  "/nix/store/dddddddddddddddddddddddddddddddd-shared-1.0": {"narSize": 1, "references": []},
+    \\  "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-root-1.0.drv": {"narSize": 999, "references": []}
     \\}
 ;
 
@@ -680,6 +765,10 @@ const Fixture = struct {
     app: App,
 
     fn init(cols: u16, rows: u16, json: []const u8) !*Fixture {
+        return initThemed(cols, rows, json, true);
+    }
+
+    fn initThemed(cols: u16, rows: u16, json: []const u8, color: bool) !*Fixture {
         const gpa = testing.allocator;
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
@@ -688,82 +777,252 @@ const Fixture = struct {
         f.store = try Store.parse(gpa, owned);
         f.graph = try Graph.init(gpa, &f.store);
 
+        var paths: usize = 0;
+        var bytes: u64 = 0;
+        for (f.store.paths) |p| {
+            if (p.isDerivation()) continue;
+            paths += 1;
+            bytes += p.nar_size;
+        }
+
         f.app = .{
             .gpa = gpa,
             .tty = undefined,
             .renderer = try Renderer.init(gpa, cols, rows),
             .winch = .{ .fd = -1, .previous_mask = posix.sigemptyset() },
-            .theme = Theme.forTerminal(true),
+            .theme = Theme.forTerminal(color),
             .store = &f.store,
             .graph = &f.graph,
+            .tree = try Tree.init(gpa, &f.store, &f.graph),
             .scope_label = "/run/current-system",
-            .order = try App.sortedBySize(gpa, &f.store),
-            .order_bytes = 0,
+            .scope_paths = paths,
+            .scope_bytes = bytes,
         };
-        f.app.order_bytes = App.totalOf(&f.store, f.app.order);
         f.app.refreshSelection();
         return f;
     }
 
     fn deinit(self: *Fixture) void {
         const gpa = testing.allocator;
-        gpa.free(self.app.order);
+        self.app.tree.deinit();
         self.app.renderer.deinit();
         self.graph.deinit();
         self.store.deinit();
         gpa.destroy(self);
     }
+
+    fn selectedName(self: *const Fixture) []const u8 {
+        return self.store.get(self.app.tree.row(self.app.selected).id).name;
+    }
 };
 
-test "derivations are left out and the rest is largest first" {
+/// Reads a row of the back buffer back out as text, so layout can be asserted
+/// on rather than eyeballed in an escape-sequence dump.
+fn rowText(app: *const App, row: u16, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var col: u16 = 0;
+    while (col < app.renderer.cols) : (col += 1) {
+        const cell = app.renderer.back[@as(usize, row) * app.renderer.cols + col];
+        len += std.unicode.utf8Encode(cell.codepoint, buf[len..]) catch 0;
+    }
+    return buf[0..len];
+}
+
+test "the first frame shows the root opened" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
     try testing.expectEqual(@as(usize, 3), f.app.rowCount());
-    try testing.expectEqualStrings("app-1.0", f.store.get(f.app.order[0]).name);
-    try testing.expectEqualStrings("libc-2.40", f.store.get(f.app.order[1]).name);
-    try testing.expectEqualStrings("tiny-0.1", f.store.get(f.app.order[2]).name);
+    try testing.expectEqualStrings("root-1.0", f.selectedName());
 }
 
-test "the selection carries its closure" {
+test "right opens, then steps into the subtree" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
-    // app pulls in libc: two paths, 300 + 200.
-    try testing.expectEqual(@as(usize, 2), f.app.selection_closure_paths);
-    try testing.expectEqual(@as(u64, 500), f.app.selection_closure_bytes);
+    f.app.moveTo(1);
+    try testing.expectEqualStrings("big-1.0", f.selectedName());
 
-    f.app.handleKey(.down);
-    try testing.expectEqual(@as(usize, 1), f.app.selection_closure_paths);
-    try testing.expectEqual(@as(u64, 200), f.app.selection_closure_bytes);
+    try f.app.handleKey(.right);
+    try testing.expectEqual(@as(usize, 4), f.app.rowCount());
+    // Still on big, which is now open.
+    try testing.expectEqualStrings("big-1.0", f.selectedName());
+
+    // A second press walks into it rather than doing nothing.
+    try f.app.handleKey(.right);
+    try testing.expectEqualStrings("shared-1.0", f.selectedName());
+}
+
+test "left closes, then steps out to the parent" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    try f.app.handleKey(.right);
+    try testing.expectEqualStrings("shared-1.0", f.selectedName());
+
+    // shared is a leaf, so the first press goes up.
+    try f.app.handleKey(.left);
+    try testing.expectEqualStrings("big-1.0", f.selectedName());
+
+    // big is open, so this closes it.
+    try f.app.handleKey(.left);
+    try testing.expectEqual(@as(usize, 3), f.app.rowCount());
+    try testing.expectEqualStrings("big-1.0", f.selectedName());
+
+    // Now closed, so this goes up again.
+    try f.app.handleKey(.left);
+    try testing.expectEqualStrings("root-1.0", f.selectedName());
+}
+
+test "enter toggles" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    try f.app.handleKey(.enter);
+    try testing.expectEqual(@as(usize, 4), f.app.rowCount());
+
+    try f.app.handleKey(.enter);
+    try testing.expectEqual(@as(usize, 3), f.app.rowCount());
+}
+
+test "opening a leaf changes nothing" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    f.app.moveTo(2);
+    try testing.expectEqualStrings("shared-1.0", f.selectedName());
+
+    try f.app.handleKey(.enter);
+    try testing.expectEqual(@as(usize, 4), f.app.rowCount());
+}
+
+test "the branch glyphs describe the shape" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+
+    // root is open, at depth 0, so no branch glyph precedes it.
+    // The root is open, at depth 0, so no branch glyph precedes it.
+    try testing.expect(std.mem.indexOf(u8, rowText(&f.app, 3, &buf), "▼ root-1.0") != null);
+    // big has a sibling below it.
+    try testing.expect(std.mem.indexOf(u8, rowText(&f.app, 4, &buf), "├─ ▼ big-1.0") != null);
+    // shared is big's only child and a leaf, and the column to its left keeps
+    // a line because big is not the last branch.
+    try testing.expect(std.mem.indexOf(u8, rowText(&f.app, 5, &buf), "│  └─   shared-1.0") != null);
+    // small is the last of root's children.
+    try testing.expect(std.mem.indexOf(u8, rowText(&f.app, 6, &buf), "└─ ▶ small-1.0") != null);
+}
+
+test "a shared path is marked the second time it appears" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    // Open both branches so shared appears twice.
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    f.app.moveTo(3);
+    try testing.expectEqualStrings("small-1.0", f.selectedName());
+    try f.app.handleKey(.right);
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+    const first = rowText(&f.app, 5, &buf);
+    try testing.expect(std.mem.indexOf(u8, first, "shared-1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "↻") == null);
+
+    var buf2: [512]u8 = undefined;
+    const second = rowText(&f.app, 7, &buf2);
+    try testing.expect(std.mem.indexOf(u8, second, "shared-1.0 ↻") != null);
 }
 
 test "movement and quit" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
-    f.app.handleKey(.{ .char = 'j' });
+    try f.app.handleKey(.{ .char = 'j' });
     try testing.expectEqual(@as(usize, 1), f.app.selected);
-    f.app.handleKey(.{ .char = 'G' });
+    try f.app.handleKey(.{ .char = 'G' });
     try testing.expectEqual(@as(usize, 2), f.app.selected);
-    f.app.handleKey(.down);
+    try f.app.handleKey(.down);
     try testing.expectEqual(@as(usize, 2), f.app.selected);
-    f.app.handleKey(.{ .char = 'g' });
+    try f.app.handleKey(.{ .char = 'g' });
     try testing.expectEqual(@as(usize, 0), f.app.selected);
 
-    f.app.handleKey(.{ .char = 'q' });
+    try f.app.handleKey(.{ .char = 'q' });
     try testing.expect(f.app.quit);
+}
+
+test "the selection carries its closure" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    // root pulls in everything: 10 + 500 + 100 + 1.
+    try testing.expectEqual(@as(usize, 4), f.app.selection_closure_paths);
+    try testing.expectEqual(@as(u64, 611), f.app.selection_closure_bytes);
+
+    f.app.moveTo(1);
+    // big and shared.
+    try testing.expectEqual(@as(usize, 2), f.app.selection_closure_paths);
+    try testing.expectEqual(@as(u64, 501), f.app.selection_closure_bytes);
+}
+
+test "the header total covers only what the tree can reach" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    // The .drv is excluded: 10 + 500 + 100 + 1, not 1610.
+    try testing.expectEqual(@as(usize, 4), f.app.scope_paths);
+    try testing.expectEqual(@as(u64, 611), f.app.scope_bytes);
+    try testing.expectEqual(@as(u64, 1610), f.store.totalNarSize());
 }
 
 test "tabs that are not implemented refuse to activate" {
     const f = try Fixture.init(100, 20, test_json);
     defer f.deinit();
 
-    f.app.handleKey(.{ .char = '2' });
+    try f.app.handleKey(.{ .char = '2' });
     try testing.expectEqual(Tab.tree, f.app.tab);
 
-    f.app.handleKey(.{ .char = '3' });
+    try f.app.handleKey(.{ .char = '3' });
     try testing.expectEqual(Tab.tree, f.app.tab);
+}
+
+test "the tab bar fits instead of being clipped at the right edge" {
+    const f = try Fixture.init(120, 20, test_json);
+    defer f.deinit();
+
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+    const header = rowText(&f.app, 0, &buf);
+
+    try testing.expect(std.mem.indexOf(u8, header, "[1] Tree") != null);
+    try testing.expect(std.mem.indexOf(u8, header, "[2] Graph") != null);
+    const trimmed = std.mem.trimEnd(u8, header, " ");
+    try testing.expect(std.mem.endsWith(u8, trimmed, "[3] Detail"));
+}
+
+test "the tab bar is dropped rather than overlapping a cramped title" {
+    const f = try Fixture.init(40, 20, test_json);
+    defer f.deinit();
+
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+    const header = rowText(&f.app, 0, &buf);
+
+    try testing.expect(std.mem.indexOf(u8, header, "nixwalk") != null);
+    try testing.expect(std.mem.indexOf(u8, header, "[1] Tree") == null);
 }
 
 test "a narrow window drops the inspector rather than cramming it" {
@@ -784,8 +1043,6 @@ test "drawing covers every cell so the panel has no seams" {
 
     const bg = f.app.theme.background;
     for (f.app.renderer.back) |cell| {
-        // Either the panel background or the selection bar; nothing left at
-        // the terminal's own colour.
         const painted = renderer_mod.Color.eql(cell.bg, bg) or
             renderer_mod.Color.eql(cell.bg, f.app.theme.selected.bg);
         try testing.expect(painted);
@@ -793,31 +1050,12 @@ test "drawing covers every cell so the panel has no seams" {
 }
 
 test "the plain theme leaves the background to the terminal" {
-    const gpa = testing.allocator;
-    const owned = try gpa.dupe(u8, test_json);
-    var store = try Store.parse(gpa, owned);
-    defer store.deinit();
-    var graph = try Graph.init(gpa, &store);
-    defer graph.deinit();
+    const f = try Fixture.initThemed(100, 20, test_json, false);
+    defer f.deinit();
 
-    var app: App = .{
-        .gpa = gpa,
-        .tty = undefined,
-        .renderer = try Renderer.init(gpa, 100, 20),
-        .winch = .{ .fd = -1, .previous_mask = posix.sigemptyset() },
-        .theme = Theme.forTerminal(false),
-        .store = &store,
-        .graph = &graph,
-        .scope_label = "/run/current-system",
-        .order = try App.sortedBySize(gpa, &store),
-        .order_bytes = 0,
-    };
-    defer gpa.free(app.order);
-    defer app.renderer.deinit();
+    f.app.draw();
 
-    app.draw();
-
-    for (app.renderer.back) |cell| {
+    for (f.app.renderer.back) |cell| {
         try testing.expect(renderer_mod.Color.eql(cell.bg, .default));
     }
 }
@@ -827,8 +1065,10 @@ test "an empty store draws without a selection" {
     defer f.deinit();
 
     try testing.expectEqual(@as(usize, 0), f.app.rowCount());
-    f.app.handleKey(.down);
-    f.app.handleKey(.end);
+    try f.app.handleKey(.down);
+    try f.app.handleKey(.right);
+    try f.app.handleKey(.left);
+    try f.app.handleKey(.enter);
     f.app.draw();
 
     try testing.expectEqual(@as(usize, 0), f.app.selected);
@@ -839,8 +1079,28 @@ test "a tiny window does not misbehave" {
     defer f.deinit();
 
     try testing.expectEqual(@as(usize, 0), f.app.listHeight());
-    f.app.handleKey(.end);
+    try f.app.handleKey(.end);
     f.app.draw();
+}
+
+test "collapsing out from under the selection leaves it in range" {
+    const f = try Fixture.init(100, 20, test_json);
+    defer f.deinit();
+
+    f.app.moveTo(1);
+    try f.app.handleKey(.right);
+    f.app.moveTo(3);
+    try f.app.handleKey(.right);
+    try testing.expectEqual(@as(usize, 5), f.app.rowCount());
+
+    // Select the deepest row, then shrink the tree underneath it.
+    f.app.moveTo(4);
+    f.app.moveTo(0);
+    try f.app.handleKey(.left);
+    try testing.expectEqual(@as(usize, 1), f.app.rowCount());
+
+    f.app.draw();
+    try testing.expect(f.app.selected < f.app.rowCount());
 }
 
 test "byte formatting" {
@@ -854,55 +1114,4 @@ test "byte formatting" {
     try testing.expectEqualStrings("13.1 GiB", try std.fmt.bufPrint(&buf, "{f}", .{
         Bytes{ .value = 14053999906 },
     }));
-}
-
-test "the header total covers only what the list shows" {
-    const f = try Fixture.init(100, 20, test_json);
-    defer f.deinit();
-
-    // The .drv is excluded from the list, so its 999 bytes must not be in
-    // the total either: 300 + 200 + 100.
-    try testing.expectEqual(@as(u64, 600), f.app.order_bytes);
-    try testing.expectEqual(@as(u64, 1599), f.store.totalNarSize());
-}
-
-/// Reads a row of the back buffer back out as text, so layout can be asserted
-/// on rather than eyeballed in an escape-sequence dump.
-fn rowText(app: *const App, row: u16, buf: []u8) []const u8 {
-    var len: usize = 0;
-    var col: u16 = 0;
-    while (col < app.renderer.cols) : (col += 1) {
-        const cell = app.renderer.back[@as(usize, row) * app.renderer.cols + col];
-        len += std.unicode.utf8Encode(cell.codepoint, buf[len..]) catch 0;
-    }
-    return buf[0..len];
-}
-
-test "the tab bar fits instead of being clipped at the right edge" {
-    const f = try Fixture.init(120, 20, test_json);
-    defer f.deinit();
-
-    f.app.draw();
-
-    var buf: [512]u8 = undefined;
-    const header = rowText(&f.app, 0, &buf);
-
-    try testing.expect(std.mem.indexOf(u8, header, "[1] Tree") != null);
-    try testing.expect(std.mem.indexOf(u8, header, "[2] Graph") != null);
-    // The one that used to be cut to "[3] Detai".
-    const trimmed = std.mem.trimEnd(u8, header, " ");
-    try testing.expect(std.mem.endsWith(u8, trimmed, "[3] Detail"));
-}
-
-test "the tab bar is dropped rather than overlapping a cramped title" {
-    const f = try Fixture.init(40, 20, test_json);
-    defer f.deinit();
-
-    f.app.draw();
-
-    var buf: [512]u8 = undefined;
-    const header = rowText(&f.app, 0, &buf);
-
-    try testing.expect(std.mem.indexOf(u8, header, "nixwalk") != null);
-    try testing.expect(std.mem.indexOf(u8, header, "[1] Tree") == null);
 }
