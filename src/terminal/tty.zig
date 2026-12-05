@@ -279,7 +279,10 @@ fn sameTermios(a: posix.termios, b: posix.termios) bool {
 /// std.posix dropped `close` in 0.17 along with `write`, so this goes through
 /// the system layer. Not retried on EINTR: Linux releases the descriptor
 /// regardless, and a second close would be closing someone else's fd.
-fn closeFd(fd: posix.fd_t) void {
+///
+/// Public because this is the module that knows Unix; the event loop has its
+/// own descriptors to close and should not repeat the dance.
+pub fn closeFd(fd: posix.fd_t) void {
     _ = posix.system.close(fd);
 }
 
