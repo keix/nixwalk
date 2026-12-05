@@ -24,6 +24,7 @@ const tty_mod = @import("terminal/tty.zig");
 const store_mod = @import("nix/store.zig");
 const graph_mod = @import("nix/graph.zig");
 const theme_mod = @import("theme.zig");
+const keymap = @import("keymap.zig");
 const tree_mod = @import("views/tree.zig");
 const inspector_mod = @import("views/inspector.zig");
 
@@ -36,6 +37,8 @@ const PathId = graph_mod.PathId;
 const Theme = theme_mod.Theme;
 const Tree = tree_mod.Tree;
 const Details = inspector_mod.Details;
+const Tab = keymap.Tab;
+const Action = keymap.Action;
 
 pub const version = "0.1.0-dev";
 
@@ -47,27 +50,6 @@ const escape_timeout_ms = 25;
 /// Columns a nesting level costs: two for the branch glyph, one to separate it
 /// from the next.
 const indent_width = 3;
-
-const Tab = enum {
-    tree,
-    graph,
-    detail,
-
-    fn label(self: Tab) []const u8 {
-        return switch (self) {
-            .tree => "Tree",
-            .graph => "Graph",
-            .detail => "Detail",
-        };
-    }
-
-    /// Graph has nothing behind it yet. Switching to a view that does not
-    /// exist shows an empty panel and reads as a bug, so it is refused until
-    /// there is something to show.
-    fn implemented(self: Tab) bool {
-        return self != .graph;
-    }
-};
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -109,6 +91,8 @@ pub const App = struct {
 
     /// One line of feedback in the footer, cleared by the next keystroke.
     status: ?[]const u8 = null,
+
+    help_open: bool = false,
 
     dirty: bool = true,
     quit: bool = false,
@@ -241,37 +225,41 @@ pub const App = struct {
             self.dirty = true;
         }
 
+        // While the help is up it is the only thing listening: any key puts
+        // it away, and none of them also do their usual job. A help overlay
+        // that quietly scrolls the list behind it is worse than one that
+        // takes a second keystroke to dismiss.
+        if (self.help_open) {
+            self.help_open = false;
+            self.dirty = true;
+            return;
+        }
+
+        try self.perform(keymap.lookup(key, self.tab) orelse return);
+    }
+
+    fn perform(self: *App, action: Action) !void {
         const half_page: isize = @intCast(@max(1, self.listHeight() / 2));
 
-        switch (key) {
-            .ctrl_c => self.quit = true,
-            .up => self.moveBy(-1),
-            .down => self.moveBy(1),
-            .right => try self.openOrDescend(),
-            .left => self.closeOrAscend(),
-            .enter => try self.toggleSelected(),
-            .home => self.moveTo(0),
-            .end => self.moveTo(self.rowCount() -| 1),
-            .page_up => self.moveBy(-half_page),
-            .page_down => self.moveBy(half_page),
-            .char => |c| switch (c) {
-                'q' => self.quit = true,
-                'j' => self.moveBy(1),
-                'k' => self.moveBy(-1),
-                'l' => try self.openOrDescend(),
-                'h' => self.closeOrAscend(),
-                'g' => self.moveTo(0),
-                'G' => self.moveTo(self.rowCount() -| 1),
-                'y' => self.copySelectedPath(),
-                '1' => self.setTab(.tree),
-                '2' => self.setTab(.graph),
-                '3' => self.setTab(.detail),
-                // C-d and C-u, which arrive as their control codepoints.
-                0x04 => self.moveBy(half_page),
-                0x15 => self.moveBy(-half_page),
-                else => {},
+        switch (action) {
+            .quit => self.quit = true,
+            .help => {
+                self.help_open = true;
+                self.dirty = true;
             },
-            else => {},
+            .move_up => self.moveBy(-1),
+            .move_down => self.moveBy(1),
+            .half_page_up => self.moveBy(-half_page),
+            .half_page_down => self.moveBy(half_page),
+            .to_top => self.moveTo(0),
+            .to_bottom => self.moveTo(self.rowCount() -| 1),
+            .open => try self.openOrDescend(),
+            .close => self.closeOrAscend(),
+            .toggle => try self.toggleSelected(),
+            .copy_path => self.copySelectedPath(),
+            .tab_tree => self.setTab(.tree),
+            .tab_graph => self.setTab(.graph),
+            .tab_detail => self.setTab(.detail),
         }
     }
 
@@ -498,6 +486,7 @@ pub const App = struct {
         }
 
         self.drawFooter();
+        if (self.help_open) self.drawHelp();
     }
 
     fn drawHeader(self: *App) void {
@@ -859,18 +848,22 @@ pub const App = struct {
         if (r.rows < footer_rows) return;
 
         const row = r.rows - 1;
-        const keys = switch (self.tab) {
-            .detail => "↑↓ Scroll   1 Tree   y Copy path   q Quit",
-            else => "↑↓ Move   → Open   ← Close   3 Detail   y Copy path   q Quit",
-        };
+
+        // Built from the binding table rather than written out here, so the
+        // hint cannot advertise a key that no longer exists.
+        var key_buf: [256]u8 = undefined;
+        const keys = keymap.footer(self.tab, &key_buf);
         _ = r.text(row, 0, keys, self.theme.dim);
+
+        // Columns, not bytes. The hint is full of arrows, which are three
+        // bytes each and one column each, so measuring it in bytes makes it
+        // look wider than it is and pushes the right-hand text off.
+        const used = columns(keys);
 
         // The status line wins the right-hand side when there is one, since
         // it is about something the user just did.
         if (self.status) |message| {
-            if (message.len + keys.len < r.cols) {
-                _ = r.text(row, @intCast(r.cols - message.len), message, self.theme.accent);
-            }
+            self.drawRightOfFooter(row, used, message);
             return;
         }
 
@@ -879,8 +872,86 @@ pub const App = struct {
             const warning = std.fmt.bufPrint(&buf, "{d} unresolved references", .{
                 self.store.unresolved_references,
             }) catch return;
-            if (warning.len + keys.len < r.cols) {
-                _ = r.text(row, @intCast(r.cols - warning.len), warning, self.theme.accent);
+            self.drawRightOfFooter(row, used, warning);
+        }
+    }
+
+    fn drawRightOfFooter(self: *App, row: u16, used: u16, text: []const u8) void {
+        const r = &self.renderer;
+        const width = columns(text);
+        if (used + width + 2 > r.cols) return;
+        _ = r.text(row, r.cols - width, text, self.theme.accent);
+    }
+
+    /// A box over the frame listing every binding that does something here,
+    /// read from the same table the keys are dispatched through.
+    fn drawHelp(self: *App) void {
+        const r = &self.renderer;
+
+        var rows: u16 = 2;
+        var widest_keys: u16 = 0;
+        var widest_label: u16 = 0;
+
+        for (keymap.bindings) |binding| {
+            if (!binding.appliesTo(self.tab)) continue;
+            rows += 1;
+
+            var buf: [64]u8 = undefined;
+            widest_keys = @max(widest_keys, @as(u16, @intCast(keymap.keyNames(binding, &buf).len)));
+            widest_label = @max(widest_label, @as(u16, @intCast(binding.label.len)));
+        }
+
+        const inner_width = widest_keys + 3 + widest_label;
+        const box_width = inner_width + 4;
+        const box_height = rows + 2;
+
+        // A help box that does not fit would cover the thing it is helping
+        // with. Better to say nothing than to draw over the screen.
+        if (box_width > r.cols or box_height > r.rows) return;
+
+        const left = (r.cols - box_width) / 2;
+        const top = (r.rows - box_height) / 2;
+
+        self.drawBox(left, top, box_width, box_height);
+
+        var row = top + 1;
+        _ = r.text(row, left + 2, "Keys", self.theme.title);
+        row += 2;
+
+        for (keymap.bindings) |binding| {
+            if (!binding.appliesTo(self.tab)) continue;
+
+            var buf: [64]u8 = undefined;
+            _ = r.text(row, left + 2, keymap.keyNames(binding, &buf), self.theme.accent);
+            _ = r.text(row, left + 2 + widest_keys + 3, binding.label, self.theme.text);
+            row += 1;
+        }
+    }
+
+    fn drawBox(self: *App, left: u16, top: u16, width: u16, height: u16) void {
+        const r = &self.renderer;
+        const edge = self.theme.separator;
+
+        var row = top;
+        while (row < top + height) : (row += 1) {
+            var col = left;
+            while (col < left + width) : (col += 1) {
+                const vertical = col == left or col == left + width - 1;
+                const horizontal = row == top or row == top + height - 1;
+
+                // Every cell is written, interior included. Restyling would
+                // leave whatever was underneath showing through — the tree's
+                // divider was doing exactly that, drawing a line down the
+                // middle of the help box.
+                const glyph: u21 = if (horizontal and vertical) corner: {
+                    if (row == top and col == left) break :corner '┌';
+                    if (row == top) break :corner '┐';
+                    if (col == left) break :corner '└';
+                    break :corner '┘';
+                } else if (horizontal) '─' else if (vertical) '│' else ' ';
+
+                const style = if (vertical or horizontal) edge else self.theme.text;
+                r.put(row, col, .{ .codepoint = glyph, .fg = style.fg, .bg = style.bg });
             }
         }
     }
@@ -894,6 +965,18 @@ pub const App = struct {
         return tty.writeAll(bytes);
     }
 };
+
+/// Columns a string occupies, which is its codepoint count — the renderer
+/// gives every codepoint one cell. Not its byte length, and not yet its true
+/// display width, since wide characters are still out of scope.
+fn columns(text: []const u8) u16 {
+    var view = std.unicode.Utf8View.init(text) catch return @intCast(text.len);
+    var it = view.iterator();
+
+    var count: u16 = 0;
+    while (it.nextCodepoint()) |_| count += 1;
+    return count;
+}
 
 fn basename(path: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
@@ -1453,4 +1536,97 @@ test "byte formatting" {
     try testing.expectEqualStrings("13.1 GiB", try std.fmt.bufPrint(&buf, "{f}", .{
         Bytes{ .value = 14053999906 },
     }));
+}
+
+test "columns counts cells, not bytes" {
+    try testing.expectEqual(@as(u16, 4), columns("Move"));
+    // Each arrow is three bytes and one cell.
+    try testing.expectEqual(@as(u16, 6), columns("↓ Move"));
+    try testing.expectEqual(@as(u16, 1), columns("↻"));
+}
+
+test "the footer hint comes from the binding table" {
+    const f = try Fixture.init(120, 24, test_json);
+    defer f.deinit();
+
+    f.app.draw();
+
+    var buf: [512]u8 = undefined;
+    const footer = rowText(&f.app, 23, &buf);
+    try testing.expect(std.mem.indexOf(u8, footer, "↓ Move") != null);
+    try testing.expect(std.mem.indexOf(u8, footer, "? Help") != null);
+    try testing.expect(std.mem.indexOf(u8, footer, "q Quit") != null);
+
+    // Switching tab switches the hint, without either being written out
+    // beside the dispatch.
+    try f.app.handleKey(.{ .char = '3' });
+    f.app.draw();
+    const detail = rowText(&f.app, 23, &buf);
+    try testing.expect(std.mem.indexOf(u8, detail, "↓ Scroll") != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "1 Tree") != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "Open") == null);
+}
+
+test "the help overlay lists the bindings and any key dismisses it" {
+    const f = try Fixture.init(100, 30, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '?' });
+    try testing.expect(f.app.help_open);
+
+    f.app.draw();
+    try testing.expect(screenContains(&f.app, "Keys"));
+    try testing.expect(screenContains(&f.app, "↓ / j"));
+    try testing.expect(screenContains(&f.app, "Copy path"));
+    try testing.expect(screenContains(&f.app, "C-d"));
+
+    // The next key closes it and does nothing else.
+    const before = f.app.selected;
+    try f.app.handleKey(.down);
+    try testing.expect(!f.app.help_open);
+    try testing.expectEqual(before, f.app.selected);
+}
+
+test "the help lists only what applies to the current tab" {
+    const f = try Fixture.init(100, 30, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '3' });
+    try f.app.handleKey(.{ .char = '?' });
+    f.app.draw();
+
+    try testing.expect(screenContains(&f.app, "Keys"));
+    try testing.expect(!screenContains(&f.app, "Toggle"));
+}
+
+test "a window too small for the help box leaves the frame alone" {
+    const f = try Fixture.init(30, 10, test_json);
+    defer f.deinit();
+
+    try f.app.handleKey(.{ .char = '?' });
+    f.app.draw();
+
+    try testing.expect(!screenContains(&f.app, "Keys"));
+}
+
+test "the help box covers what is under it" {
+    const f = try Fixture.init(110, 30, test_json);
+    defer f.deinit();
+
+    // The divider between tree and inspector runs down the middle, straight
+    // through where the box lands.
+    const divider = f.app.splitColumn().?;
+    f.app.draw();
+    try testing.expectEqual(
+        @as(u21, '│'),
+        f.app.renderer.back[@as(usize, 15) * 110 + divider].codepoint,
+    );
+
+    try f.app.handleKey(.{ .char = '?' });
+    f.app.draw();
+
+    // Inside the box, that column is now the box's own blank, not the
+    // divider showing through.
+    const covered = f.app.renderer.back[@as(usize, 15) * 110 + divider].codepoint;
+    try testing.expect(covered != '│');
 }
